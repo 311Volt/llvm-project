@@ -226,7 +226,9 @@ struct ol_context_impl_t {
     if (auto Err = requireDevice(Device))
       return std::move(Err);
     auto AllocOrErr =
-        PluginCtx->allocate(*Device->Device, Size, Kind, Alignment);
+        Kind == OL_ALLOC_TYPE_HOST
+            ? PluginCtx->allocateHost(Size, Alignment)
+            : PluginCtx->allocate(*Device->Device, Size, Kind, Alignment);
     if (!AllocOrErr)
       return AllocOrErr.takeError();
 

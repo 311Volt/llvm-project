@@ -48,10 +48,10 @@ public:
   Error initAsyncInfoImpl(GenericDeviceTy &Device,
                           AsyncInfoWrapperTy &AsyncInfoWrapper) override;
 
-  llvm::Expected<void *> allocateImpl(GenericDeviceTy &Device, int64_t Size,
+  llvm::Expected<void *> allocateImpl(GenericDeviceTy *Device, int64_t Size,
                                       ol_alloc_type_t Kind, size_t Alignment,
                                       GenericProfilerTy *ProfilerPtr) override;
-  llvm::Error deallocateImpl(GenericDeviceTy &Device, void *Ptr,
+  llvm::Error deallocateImpl(GenericDeviceTy *Device, void *Ptr,
                              ol_alloc_type_t Kind,
                              GenericProfilerTy *ProfilerPtr) override;
 

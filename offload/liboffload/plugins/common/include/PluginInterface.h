@@ -707,6 +707,7 @@ public:
 
 /// Description of an allocation recorded inside of an AllocationRegistryTy.
 struct PluginAllocInfoTy {
+  /// The owning device for device and managed memory, or null for host memory.
   GenericDeviceTy *Device;
   ol_alloc_type_t Kind;
   /// The address the allocation was returned at. [Base, Base + Size) is the
@@ -719,17 +720,19 @@ struct PluginAllocInfoTy {
 /// address.
 class AllocationRegistryTy {
 public:
-  /// Add the allocation of \p Size bytes of \p Kind memory at \p Ptr,
-  /// requested on \p Device. Must be called once per allocation, pooled or
-  /// not.
+  /// Add the allocation of \p Size bytes of \p Kind memory at \p Ptr, bound
+  /// to \p Device, or to no device for host memory. Must be called once per
+  /// allocation, pooled or not.
   void add(void *Ptr, size_t Size, ol_alloc_type_t Kind,
            GenericDeviceTy *Device);
 
   /// Remove the allocation at \p Ptr and return it. Fails with NOT_FOUND when
-  /// \p Ptr is not the base of a live allocation. Must be called prior to the
-  /// actual deallocation, before an allocation on another thread has a chance
-  /// to reuse \p Ptr.
-  llvm::Expected<PluginAllocInfoTy> remove(void *Ptr);
+  /// \p Ptr is not the base of a live allocation, and with INVALID_ARGUMENT
+  /// when \p ExpectedKind is given and the allocation is of another kind, in
+  /// which case it is kept. Must be called prior to the actual deallocation,
+  /// before an allocation on another thread has a chance to reuse \p Ptr.
+  llvm::Expected<PluginAllocInfoTy>
+  remove(void *Ptr, std::optional<ol_alloc_type_t> ExpectedKind = std::nullopt);
 
   /// Look up the live allocation containing \p Ptr, which may point anywhere
   /// inside it. Fails with NOT_FOUND when there is none.
@@ -739,6 +742,7 @@ private:
   struct EntryTy {
     size_t Size;
     ol_alloc_type_t Kind;
+    /// The device the allocation is bound to, or null for host allocations.
     GenericDeviceTy *Device;
   };
 
@@ -750,7 +754,7 @@ private:
 /// memory comes from the same place as memory the context hands out directly.
 class ContextAllocatorTy final : public DeviceAllocatorTy {
 public:
-  ContextAllocatorTy(PluginContextTy &Context, GenericDeviceTy &Device)
+  ContextAllocatorTy(PluginContextTy &Context, GenericDeviceTy *Device)
       : Context(Context), Device(Device) {}
 
   llvm::Expected<void *> allocate(size_t Size, ol_alloc_type_t Kind,
@@ -759,7 +763,7 @@ public:
 
 private:
   PluginContextTy &Context;
-  GenericDeviceTy &Device;
+  GenericDeviceTy *Device; // Null for the host pool.
 };
 
 /// A plugin-side context grouping a set of devices.
@@ -787,23 +791,37 @@ struct PluginContextTy {
   virtual Error initAsyncInfoImpl(GenericDeviceTy &Device,
                                   AsyncInfoWrapperTy &AsyncInfoWrapper) = 0;
 
-  /// Allocate Size bytes of Kind memory accessible from Device.
+  /// Allocate device or managed memory on a device of this context.
   llvm::Expected<void *> allocate(GenericDeviceTy &Device, int64_t Size,
                                   ol_alloc_type_t Kind, size_t Alignment,
                                   GenericProfilerTy *ProfilerPtr = nullptr);
 
-  /// Serve an allocation requested through allocate, which decides pooling.
+  /// Allocate host memory accessible from every device in this context.
+  llvm::Expected<void *> allocateHost(int64_t Size, size_t Alignment) {
+    return allocateCommon(/*Device=*/nullptr, Size, OL_ALLOC_TYPE_HOST,
+                          Alignment, /*ProfilerPtr=*/nullptr);
+  }
+
+  /// Free an allocation of any kind. Returns NOT_FOUND if \p Ptr is not the
+  /// base of a live allocation in this context.
+  llvm::Error deallocate(void *Ptr, GenericProfilerTy *ProfilerPtr = nullptr) {
+    return deallocateChecked(Ptr, std::nullopt, ProfilerPtr);
+  }
+
+  /// Like deallocate, but return INVALID_ARGUMENT for a non-host allocation
+  /// and leave it live.
+  llvm::Error deallocateHost(void *Ptr) {
+    return deallocateChecked(Ptr, OL_ALLOC_TYPE_HOST, nullptr);
+  }
+
+  /// Allocate backing storage for a pool or a direct allocation. \p Device
+  /// is null exactly for host memory.
   virtual llvm::Expected<void *>
-  allocateImpl(GenericDeviceTy &Device, int64_t Size, ol_alloc_type_t Kind,
+  allocateImpl(GenericDeviceTy *Device, int64_t Size, ol_alloc_type_t Kind,
                size_t Alignment, GenericProfilerTy *ProfilerPtr = nullptr);
 
-  /// Free an allocation made through allocate. \p Ptr must be the address the
-  /// allocation was returned at; returns NOT_FOUND when it is not that of a
-  /// live allocation of this context.
-  llvm::Error deallocate(void *Ptr, GenericProfilerTy *ProfilerPtr = nullptr);
-
-  /// Serve the deallocation requested through deallocate.
-  virtual llvm::Error deallocateImpl(GenericDeviceTy &Device, void *Ptr,
+  /// Free backing storage with the same device and kind as in allocateImpl.
+  virtual llvm::Error deallocateImpl(GenericDeviceTy *Device, void *Ptr,
                                      ol_alloc_type_t Kind,
                                      GenericProfilerTy *ProfilerPtr = nullptr);
 
@@ -828,9 +846,16 @@ protected:
   llvm::SmallVector<GenericDeviceTy *> Devices;
 
 private:
-  /// Return the pool that serves allocations of \p Kind memory on \p Device,
-  /// or null when they are not pooled.
-  MemoryManagerTy *getMemoryManagerFor(GenericDeviceTy &Device,
+  llvm::Expected<void *> allocateCommon(GenericDeviceTy *Device, int64_t Size,
+                                        ol_alloc_type_t Kind, size_t Alignment,
+                                        GenericProfilerTy *ProfilerPtr);
+  llvm::Error deallocateChecked(void *Ptr,
+                                std::optional<ol_alloc_type_t> ExpectedKind,
+                                GenericProfilerTy *ProfilerPtr);
+
+  /// Return the pool for this allocation, or null if pooling is disabled.
+  /// A null \p Device selects the context's host pool.
+  MemoryManagerTy *getMemoryManagerFor(GenericDeviceTy *Device,
                                        ol_alloc_type_t Kind);
   MemoryManagerTy *getDeviceMemoryManagerFor(GenericDeviceTy &Device,
                                              ol_alloc_type_t Kind);

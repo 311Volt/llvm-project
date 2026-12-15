@@ -62,15 +62,15 @@ Error LevelZeroPluginContextTy::initAllocators() {
 }
 
 Expected<void *>
-LevelZeroPluginContextTy::allocateImpl(GenericDeviceTy &Device, int64_t Size,
+LevelZeroPluginContextTy::allocateImpl(GenericDeviceTy *Device, int64_t Size,
                                        ol_alloc_type_t Kind, size_t Alignment,
                                        GenericProfilerTy * /*ProfilerPtr*/) {
   MemAllocatorTy *Allocator = nullptr;
   if (Kind == OL_ALLOC_TYPE_HOST) {
     Allocator = &HostAllocator;
   } else {
-    auto &L0Device = static_cast<L0DeviceTy &>(Device);
-    auto It = DeviceAllocators.find(&L0Device);
+    auto *L0Device = static_cast<L0DeviceTy *>(Device);
+    auto It = DeviceAllocators.find(L0Device);
     if (It == DeviceAllocators.end())
       return Plugin::error(ErrorCode::INVALID_DEVICE,
                            "device is not part of this context");
@@ -84,12 +84,12 @@ LevelZeroPluginContextTy::allocateImpl(GenericDeviceTy &Device, int64_t Size,
 }
 
 Error LevelZeroPluginContextTy::deallocateImpl(
-    GenericDeviceTy &Device, void *Ptr, ol_alloc_type_t Kind,
+    GenericDeviceTy *Device, void *Ptr, ol_alloc_type_t Kind,
     GenericProfilerTy * /*ProfilerPtr*/) {
   if (Kind == OL_ALLOC_TYPE_HOST)
     return HostAllocator.dealloc(Ptr);
-  auto &L0Device = static_cast<L0DeviceTy &>(Device);
-  auto It = DeviceAllocators.find(&L0Device);
+  auto *L0Device = static_cast<L0DeviceTy *>(Device);
+  auto It = DeviceAllocators.find(L0Device);
   if (It == DeviceAllocators.end())
     return Plugin::error(ErrorCode::INVALID_DEVICE,
                          "device is not part of this context");

@@ -444,10 +444,14 @@ Expected<void *> PinnedAllocationMapTy::registerMemory(void *HstPtr,
 
   // If pinned, just insert the entry representing the whole pinned buffer.
   if (*IsPinnedOrErr) {
+    if (!contains(BaseHstPtr, BaseSize, HstPtr, Size))
+      return Plugin::error(ErrorCode::INVALID_ARGUMENT,
+                           "partial overlapping not allowed in locked buffers");
     if (auto Err = insertEntry(BaseHstPtr, BaseDevAccessiblePtr, BaseSize,
                                /*Externallylocked=*/true))
       return std::move(Err);
-    return BaseDevAccessiblePtr;
+    return utils::advancePtr(BaseDevAccessiblePtr,
+                             utils::getPtrDiff(HstPtr, BaseHstPtr));
   }
 
   // Not externally pinned. Do nothing if locking of mapped buffers is disabled.
@@ -753,7 +757,7 @@ PluginContextTy::getDeviceMemoryManagerFor(GenericDeviceTy &Device,
     return It->second.Manager.get();
 
   MemoryPoolTy Pool;
-  Pool.Allocator = std::make_unique<ContextAllocatorTy>(*this, Device);
+  Pool.Allocator = std::make_unique<ContextAllocatorTy>(*this, &Device);
   Pool.Manager =
       std::make_unique<MemoryManagerTy>(*Pool.Allocator, Threshold, Kind);
   auto *Raw = Pool.Manager.get();
@@ -762,8 +766,6 @@ PluginContextTy::getDeviceMemoryManagerFor(GenericDeviceTy &Device,
 }
 
 MemoryManagerTy *PluginContextTy::getHostMemoryManager() {
-  if (Devices.empty())
-    return nullptr;
   // Pooled memory would hide allocations and deallocations from the traces.
   if (TraceInfo)
     return nullptr;
@@ -773,7 +775,7 @@ MemoryManagerTy *PluginContextTy::getHostMemoryManager() {
     return HostMemoryManager.Manager.get();
 
   HostMemoryManager.Allocator =
-      std::make_unique<ContextAllocatorTy>(*this, *Devices.front());
+      std::make_unique<ContextAllocatorTy>(*this, /*Device=*/nullptr);
   HostMemoryManager.Manager = std::make_unique<MemoryManagerTy>(
       *HostMemoryManager.Allocator, MemoryManagerTy::DefaultSizeThreshold,
       OL_ALLOC_TYPE_HOST);
@@ -796,16 +798,30 @@ Error ContextAllocatorTy::free(void *TgtPtr, ol_alloc_type_t Kind) {
   return Context.deallocateImpl(Device, TgtPtr, Kind);
 }
 
-MemoryManagerTy *PluginContextTy::getMemoryManagerFor(GenericDeviceTy &Device,
+MemoryManagerTy *PluginContextTy::getMemoryManagerFor(GenericDeviceTy *Device,
                                                       ol_alloc_type_t Kind) {
-  return Kind == OL_ALLOC_TYPE_HOST ? getHostMemoryManager()
-                                    : getDeviceMemoryManagerFor(Device, Kind);
+  assert((Kind == OL_ALLOC_TYPE_HOST) == !Device &&
+         "only host allocations are not bound to a device");
+  return Device ? getDeviceMemoryManagerFor(*Device, Kind)
+                : getHostMemoryManager();
 }
 
 Expected<void *> PluginContextTy::allocate(GenericDeviceTy &Device,
                                            int64_t Size, ol_alloc_type_t Kind,
                                            size_t Alignment,
                                            GenericProfilerTy *ProfilerPtr) {
+  if (Kind != OL_ALLOC_TYPE_DEVICE && Kind != OL_ALLOC_TYPE_MANAGED)
+    return Plugin::error(ErrorCode::INVALID_ENUMERATION,
+                         "expected a device or managed allocation");
+  assert(llvm::is_contained(Devices, &Device) &&
+         "device does not belong to the context");
+  return allocateCommon(&Device, Size, Kind, Alignment, ProfilerPtr);
+}
+
+Expected<void *>
+PluginContextTy::allocateCommon(GenericDeviceTy *Device, int64_t Size,
+                                ol_alloc_type_t Kind, size_t Alignment,
+                                GenericProfilerTy *ProfilerPtr) {
   MemoryManagerTy *Manager = getMemoryManagerFor(Device, Kind);
   auto AllocOrErr =
       Manager ? Manager->allocate(Size, Alignment)
@@ -814,7 +830,7 @@ Expected<void *> PluginContextTy::allocate(GenericDeviceTy &Device,
     return AllocOrErr.takeError();
 
   if (*AllocOrErr) {
-    AllocsRegistry.add(*AllocOrErr, Size, Kind, &Device);
+    AllocsRegistry.add(*AllocOrErr, Size, Kind, Device);
     if (TraceInfo)
       Plugin.recordAllocation(*AllocOrErr, Size, Kind, *TraceInfo);
   }
@@ -822,25 +838,33 @@ Expected<void *> PluginContextTy::allocate(GenericDeviceTy &Device,
   return AllocOrErr;
 }
 
-Expected<void *> PluginContextTy::allocateImpl(GenericDeviceTy &Device,
+Expected<void *> PluginContextTy::allocateImpl(GenericDeviceTy *Device,
                                                int64_t Size,
                                                ol_alloc_type_t Kind,
                                                size_t Alignment,
                                                GenericProfilerTy *ProfilerPtr) {
-  return Device.dataAlloc(Size, Kind, Alignment, ProfilerPtr);
+  // Use the first device for backends that serve host allocations through a
+  // device allocator. The context still owns the allocation.
+  if (!Device) {
+    if (Devices.empty())
+      return Plugin::error(ErrorCode::UNSUPPORTED,
+                           "host allocations need a device in the context");
+    Device = Devices.front();
+  }
+  return Device->dataAlloc(Size, Kind, Alignment, ProfilerPtr);
 }
 
-Error PluginContextTy::deallocate(void *Ptr, GenericProfilerTy *ProfilerPtr) {
+Error PluginContextTy::deallocateChecked(
+    void *Ptr, std::optional<ol_alloc_type_t> ExpectedKind,
+    GenericProfilerTy *ProfilerPtr) {
   if (TraceInfo)
-    Plugin.recordDeallocation(Ptr, /*ExpectedKind=*/std::nullopt, *TraceInfo);
+    Plugin.recordDeallocation(Ptr, ExpectedKind, *TraceInfo);
 
-  auto InfoOrErr = AllocsRegistry.remove(Ptr);
+  auto InfoOrErr = AllocsRegistry.remove(Ptr, ExpectedKind);
   if (!InfoOrErr)
     return InfoOrErr.takeError();
 
-  // Every allocation is freed through the device it was requested on, host
-  // allocations included.
-  GenericDeviceTy &Device = *InfoOrErr->Device;
+  GenericDeviceTy *Device = InfoOrErr->Device;
   ol_alloc_type_t Kind = InfoOrErr->Kind;
 
   if (MemoryManagerTy *Manager = getMemoryManagerFor(Device, Kind))
@@ -849,10 +873,14 @@ Error PluginContextTy::deallocate(void *Ptr, GenericProfilerTy *ProfilerPtr) {
   return deallocateImpl(Device, Ptr, Kind, ProfilerPtr);
 }
 
-Error PluginContextTy::deallocateImpl(GenericDeviceTy &Device, void *Ptr,
+Error PluginContextTy::deallocateImpl(GenericDeviceTy *Device, void *Ptr,
                                       ol_alloc_type_t Kind,
                                       GenericProfilerTy *ProfilerPtr) {
-  return Device.dataDelete(Ptr, Kind, ProfilerPtr);
+  if (!Device) {
+    assert(!Devices.empty() && "missing device used by allocateImpl");
+    Device = Devices.front();
+  }
+  return Device->dataDelete(Ptr, Kind, ProfilerPtr);
 }
 
 /// The error returned for a pointer that is not a live allocation of a
@@ -864,18 +892,25 @@ static Error createAllocationNotFoundError() {
 
 void AllocationRegistryTy::add(void *Ptr, size_t Size, ol_alloc_type_t Kind,
                                GenericDeviceTy *Device) {
+  assert((Kind == OL_ALLOC_TYPE_HOST) == !Device &&
+         "only host allocations are not bound to a device");
   std::lock_guard<std::mutex> Lock(Mutex);
   [[maybe_unused]] bool Inserted =
       Allocs.try_emplace(Ptr, EntryTy{Size, Kind, Device}).second;
   assert(Inserted && "allocator handed out a live allocation");
 }
 
-Expected<PluginAllocInfoTy> AllocationRegistryTy::remove(void *Ptr) {
+Expected<PluginAllocInfoTy>
+AllocationRegistryTy::remove(void *Ptr,
+                             std::optional<ol_alloc_type_t> ExpectedKind) {
   std::lock_guard<std::mutex> Lock(Mutex);
   auto It = Allocs.find(Ptr);
   if (It == Allocs.end())
     return createAllocationNotFoundError();
   const EntryTy &Entry = It->second;
+  if (ExpectedKind && Entry.Kind != *ExpectedKind)
+    return Plugin::error(ErrorCode::INVALID_ARGUMENT,
+                         "pointer is not an allocation of the expected type");
   PluginAllocInfoTy Info{Entry.Device, Entry.Kind, Ptr, Entry.Size};
   Allocs.erase(It);
   return Info;
