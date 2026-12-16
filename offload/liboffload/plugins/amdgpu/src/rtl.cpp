@@ -20,6 +20,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <system_error>
 #include <unistd.h>
@@ -38,6 +39,7 @@
 #include "PluginInterface.h"
 #include "UtilitiesRTL.h"
 
+#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -3036,40 +3038,7 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
                             size_t Alignment) override;
 
   /// Deallocate memory on the device or related to the device.
-  Error free(void *TgtPtr, ol_alloc_type_t Kind) override {
-    if (TgtPtr == nullptr)
-      return Plugin::success();
-
-    AMDGPUMemoryPoolTy *MemoryPool = nullptr;
-    switch (Kind) {
-    case OL_ALLOC_TYPE_DEVICE:
-      MemoryPool = CoarseGrainedMemoryPools[0];
-      break;
-    case OL_ALLOC_TYPE_HOST:
-      MemoryPool = &HostDevice.getFineGrainedMemoryPool();
-      break;
-    case OL_ALLOC_TYPE_MANAGED:
-      MemoryPool = &HostDevice.getFineGrainedMemoryPool();
-      break;
-    default:
-      llvm_unreachable("unexpected allocation type");
-    }
-
-    if (!MemoryPool)
-      return Plugin::error(ErrorCode::OUT_OF_RESOURCES,
-                           "no memory pool for the specified allocation kind");
-
-    // See allocate() for the registration of host / shared memory as pinned
-    // memory.
-    if (Kind == OL_ALLOC_TYPE_HOST || Kind == OL_ALLOC_TYPE_MANAGED)
-      if (auto Err = PinnedAllocs.unregisterHostBuffer(TgtPtr))
-        return Err;
-
-    if (auto Err = MemoryPool->deallocate(TgtPtr))
-      return Err;
-
-    return Plugin::success();
-  }
+  Error free(void *TgtPtr, ol_alloc_type_t Kind) override;
 
   /// Synchronize current thread with the pending operations on the async info.
   Error synchronizeImpl(__tgt_async_info &AsyncInfo,
@@ -3193,8 +3162,7 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
                                               HostLinkIsXGMI);
 
     // Use one-step asynchronous operation when host memory is already pinned.
-    if (void *PinnedPtr =
-            PinnedAllocs.getDeviceAccessiblePtrFromPinnedBuffer(HstPtr)) {
+    if (void *PinnedPtr = getPinnedPtr(HstPtr)) {
       if (auto Err = getStream(AsyncInfoWrapper, Stream))
         return Err;
       return Stream->pushPinnedMemoryCopyAsync(TgtPtr, PinnedPtr, Size);
@@ -3256,8 +3224,7 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
     auto ProfilerSpecificData = getOrNullProfilerSpecificData(AsyncInfoWrapper);
 
     // Use one-step asynchronous operation when host memory is already pinned.
-    if (void *PinnedPtr =
-            PinnedAllocs.getDeviceAccessiblePtrFromPinnedBuffer(HstPtr)) {
+    if (void *PinnedPtr = getPinnedPtr(HstPtr)) {
       if (auto Err = getStream(AsyncInfoWrapper, Stream))
         return Err;
 
@@ -3355,15 +3322,13 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
                        Span(Copy.SrcPitch, Copy.SrcSlicePitch, Copy.SrcOffset)};
 
     if (Copy.DstIsHost) {
-      if (void *P =
-              PinnedAllocs.getDeviceAccessiblePtrFromPinnedBuffer(Copy.DstPtr))
+      if (void *P = getPinnedPtr(Copy.DstPtr))
         Local.DstPtr = P;
       else
         Unpinned[0] = Copy.DstPtr;
     }
     if (Copy.SrcIsHost) {
-      if (void *P =
-              PinnedAllocs.getDeviceAccessiblePtrFromPinnedBuffer(Copy.SrcPtr))
+      if (void *P = getPinnedPtr(Copy.SrcPtr))
         Local.SrcPtr = P;
       else
         Unpinned[1] = Copy.SrcPtr;
@@ -3993,6 +3958,22 @@ struct AMDGPUDeviceTy : public GenericDeviceTy, AMDGenericDeviceTy {
 private:
   using AMDGPUEventRef = AMDGPUResourceRef<AMDGPUEventTy>;
   using AMDGPUEventManagerTy = GenericDeviceResourceManagerTy<AMDGPUEventRef>;
+
+  /// Look up both explicit registrations on this device and allocations
+  /// made through any device of the plugin that this GPU can access.
+  void *getPinnedPtr(const void *HstPtr) const;
+
+  AMDGPUMemoryPoolTy *getMemoryPool(ol_alloc_type_t Kind) {
+    switch (Kind) {
+    case OL_ALLOC_TYPE_DEVICE:
+      return CoarseGrainedMemoryPools[0];
+    case OL_ALLOC_TYPE_HOST:
+    case OL_ALLOC_TYPE_MANAGED:
+      return &HostDevice.getFineGrainedMemoryPool();
+    default:
+      llvm_unreachable("unexpected allocation type");
+    }
+  }
 
   /// Common method to invoke a single threaded constructor or destructor
   /// kernel by name.
@@ -4655,6 +4636,43 @@ struct AMDGPUPluginTy final : public GenericPluginTy {
     return Plugin::success();
   }
 
+  /// Track the backing allocation until it is returned to HSA, including
+  /// while it is cached in a context's memory pool.
+  Error registerPinnedHostAllocation(void *Ptr, size_t Size,
+                                     SmallBitVector AccessibleDevices) {
+    assert(Ptr && Size && "invalid allocation");
+    std::lock_guard<std::shared_mutex> Lock(PinnedHostAllocsMutex);
+    uintptr_t Base = reinterpret_cast<uintptr_t>(Ptr);
+    auto Entry = PinnedHostAllocationTy{Size, std::move(AccessibleDevices)};
+    if (!PinnedHostAllocs.try_emplace(Base, std::move(Entry)).second)
+      return Plugin::error(ErrorCode::INVALID_ARGUMENT,
+                           "host allocation is already registered");
+    return Plugin::success();
+  }
+
+  /// Unregister the host or managed memory allocated at \p Ptr, which is
+  /// being deallocated.
+  Error unregisterPinnedHostAllocation(void *Ptr) {
+    std::lock_guard<std::shared_mutex> Lock(PinnedHostAllocsMutex);
+    if (!PinnedHostAllocs.erase(reinterpret_cast<uintptr_t>(Ptr)))
+      return Plugin::error(ErrorCode::INVALID_ARGUMENT,
+                           "cannot find host allocation");
+    return Plugin::success();
+  }
+
+  /// Whether \p DeviceId can transfer directly to or from \p Ptr.
+  bool isPinnedHostAllocation(const void *Ptr, int32_t DeviceId) const {
+    uintptr_t Addr = reinterpret_cast<uintptr_t>(Ptr);
+    std::shared_lock<std::shared_mutex> Lock(PinnedHostAllocsMutex);
+    // Check the last allocation starting at or before Ptr.
+    auto It = PinnedHostAllocs.upper_bound(Addr);
+    if (It == PinnedHostAllocs.begin())
+      return false;
+    --It;
+    return Addr - It->first < It->second.Size &&
+           It->second.AccessibleDevices.test(DeviceId);
+  }
+
 private:
   /// Event handler that will be called by ROCr if an event is detected.
   static hsa_status_t eventHandler(const hsa_amd_event_t *Event,
@@ -4747,6 +4765,16 @@ private:
 
   /// The host devices, one per HSA host agent.
   llvm::SmallVector<AMDHostDeviceTy *> HostDevices;
+
+  /// Host and managed allocations come from a host agent's fine-grained
+  /// pool. Their host address is usable directly by the agents granted access
+  /// to that pool. Kernel agent indices correspond to plugin device IDs.
+  struct PinnedHostAllocationTy {
+    size_t Size;
+    SmallBitVector AccessibleDevices;
+  };
+  std::map<uintptr_t, PinnedHostAllocationTy> PinnedHostAllocs;
+  mutable std::shared_mutex PinnedHostAllocsMutex;
 };
 
 Error AMDGPUKernelTy::launchImpl(GenericDeviceTy &GenericDevice,
@@ -4957,21 +4985,7 @@ Expected<void *> AMDGPUDeviceTy::allocate(size_t Size, ol_alloc_type_t Kind,
     return nullptr;
 
   // Find the correct memory pool.
-  AMDGPUMemoryPoolTy *MemoryPool = nullptr;
-  switch (Kind) {
-  case OL_ALLOC_TYPE_DEVICE:
-    MemoryPool = CoarseGrainedMemoryPools[0];
-    break;
-  case OL_ALLOC_TYPE_HOST:
-    MemoryPool = &HostDevice.getFineGrainedMemoryPool();
-    break;
-  case OL_ALLOC_TYPE_MANAGED:
-    MemoryPool = &HostDevice.getFineGrainedMemoryPool();
-    break;
-  default:
-    llvm_unreachable("unexpected allocation type");
-  }
-
+  AMDGPUMemoryPoolTy *MemoryPool = getMemoryPool(Kind);
   if (!MemoryPool)
     return Plugin::error(ErrorCode::UNSUPPORTED,
                          "no memory pool for the specified allocation kind");
@@ -4982,27 +4996,60 @@ Expected<void *> AMDGPUDeviceTy::allocate(size_t Size, ol_alloc_type_t Kind,
     return std::move(Err);
 
   if (Alloc) {
-    // Get a list of agents that can access this memory pool. Inherently
-    // necessary for host or shared allocations Also enabled for device memory
-    // to allow device to device memcpy
+    // Keep the set of GPUs granted access to host and managed allocations.
+    // Device allocations also enable peer access for device-to-device copies.
+    auto &AMDPlugin = static_cast<AMDGPUPluginTy &>(Plugin);
+    const auto &KernelAgents = AMDPlugin.getKernelAgents();
+    SmallBitVector AccessibleDevices(KernelAgents.size());
     llvm::SmallVector<hsa_agent_t> Agents;
-    llvm::copy_if(static_cast<AMDGPUPluginTy &>(Plugin).getKernelAgents(),
-                  std::back_inserter(Agents), [&](hsa_agent_t Agent) {
-                    return MemoryPool->canAccess(Agent);
-                  });
+    for (auto [Id, Agent] : llvm::enumerate(KernelAgents)) {
+      if (!MemoryPool->canAccess(Agent))
+        continue;
+      Agents.push_back(Agent);
+      AccessibleDevices.set(Id);
+    }
 
     // Enable all valid kernel agents to access the buffer.
     if (auto Err = MemoryPool->enableAccess(Alloc, Size, Agents))
-      return std::move(Err);
+      return joinErrors(std::move(Err), MemoryPool->deallocate(Alloc));
 
-    // Register host / shared memory as pinned memory, so that transfers reading
-    // from it can take a device-accessible path.
     if (Kind == OL_ALLOC_TYPE_HOST || Kind == OL_ALLOC_TYPE_MANAGED)
-      if (auto Err = PinnedAllocs.registerHostBuffer(Alloc, Alloc, Size))
-        return std::move(Err);
+      if (auto Err = AMDPlugin.registerPinnedHostAllocation(
+              Alloc, Size, std::move(AccessibleDevices)))
+        return joinErrors(std::move(Err), MemoryPool->deallocate(Alloc));
   }
 
   return Alloc;
+}
+
+Error AMDGPUDeviceTy::free(void *TgtPtr, ol_alloc_type_t Kind) {
+  if (TgtPtr == nullptr)
+    return Plugin::success();
+
+  AMDGPUMemoryPoolTy *MemoryPool = getMemoryPool(Kind);
+  if (!MemoryPool)
+    return Plugin::error(ErrorCode::OUT_OF_RESOURCES,
+                         "no memory pool for the specified allocation kind");
+
+  // Remove the entry before HSA can reuse the address.
+  if (Kind == OL_ALLOC_TYPE_HOST || Kind == OL_ALLOC_TYPE_MANAGED)
+    if (auto Err = static_cast<AMDGPUPluginTy &>(Plugin)
+                       .unregisterPinnedHostAllocation(TgtPtr))
+      return Err;
+
+  return MemoryPool->deallocate(TgtPtr);
+}
+
+void *AMDGPUDeviceTy::getPinnedPtr(const void *HstPtr) const {
+  if (void *PinnedPtr =
+          PinnedAllocs.getDeviceAccessiblePtrFromPinnedBuffer(HstPtr))
+    return PinnedPtr;
+
+  // Host and managed allocations are accessed at their host address.
+  const auto &AMDPlugin = static_cast<const AMDGPUPluginTy &>(Plugin);
+  if (AMDPlugin.isPinnedHostAllocation(HstPtr, DeviceId))
+    return const_cast<void *>(HstPtr);
+  return nullptr;
 }
 
 void AMDGPUQueueTy::callbackError(hsa_status_t Status, hsa_queue_t *Source,

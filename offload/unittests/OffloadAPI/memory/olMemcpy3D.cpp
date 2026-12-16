@@ -10,7 +10,9 @@
 #include <OffloadAPI.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 using olMemcpy3DTest = OffloadQueueTest;
@@ -33,7 +35,63 @@ constexpr size_t Rows = 8;
 constexpr size_t Slices = 4;
 constexpr size_t SlicePitch = Pitch * Rows;
 constexpr size_t Total = SlicePitch * Slices;
+
+DeviceSetsVec hostAllocationDevices() {
+  auto Sets = allDevicesSeparatelyWithHost();
+  for (auto &Group : groupedCompatibleDevices())
+    Sets.push_back(std::move(Group));
+  return Sets;
+}
 } // namespace
+
+using olMemcpy3DHostAllocTest = OffloadDeviceTest;
+OFFLOAD_TESTS_INSTANTIATE_WITH_DEVICES(olMemcpy3DHostAllocTest,
+                                       hostAllocationDevices());
+
+TEST_P(olMemcpy3DHostAllocTest, QueuedRoundTrip) {
+  // On AMDGPU the pageable path synchronizes the queue to lock the buffer.
+  // Keep earlier work pending so either copy taking that path fails the test.
+  const bool CheckAsync = getPlatformBackend() == OL_PLATFORM_BACKEND_AMDGPU;
+  if (CheckAsync)
+    SKIP_IF_FORCE_SYNC_OPS();
+
+  // In a multi-device context, use a different GPU for the transfers.
+  void *Buffer, *Alloc;
+  ASSERT_SUCCESS(olMemAllocHost(Context, Devices.front(), 2 * Total, &Buffer));
+  ASSERT_NE(Buffer, nullptr);
+  auto *Input = static_cast<uint8_t *>(Buffer);
+  auto *Output = Input + Total;
+  std::iota(Input, Input + Total, 1);
+  std::fill_n(Output, Total, 0);
+
+  auto CopyDevice = Devices.back();
+  ASSERT_SUCCESS(
+      olMemAlloc(Context, CopyDevice, OL_ALLOC_TYPE_DEVICE, Total, &Alloc));
+  ol_queue_handle_t Queue;
+  ASSERT_SUCCESS(olCreateQueue(Context, CopyDevice, &Queue));
+  ManuallyTriggeredTask Task;
+  if (CheckAsync)
+    ASSERT_SUCCESS(Task.enqueue(Queue));
+
+  ol_dimensions_t Zero = {0, 0, 0};
+  ol_dimensions_t Extent = {Pitch, Rows, Slices};
+  auto ToDevice = copy3D(Queue, Alloc, CopyDevice, Zero, Pitch, SlicePitch,
+                         Input, Host, Zero, Pitch, SlicePitch, Extent);
+  // The destination is an interior pointer into the same host allocation.
+  auto ToHost = copy3D(Queue, Output, Host, Zero, Pitch, SlicePitch, Alloc,
+                       CopyDevice, Zero, Pitch, SlicePitch, Extent);
+  if (CheckAsync)
+    Task.release();
+  ASSERT_SUCCESS(olSyncQueue(Queue));
+  if (CheckAsync)
+    ASSERT_SUCCESS(olDestroyEvent(Task.CompleteEvent));
+  ASSERT_SUCCESS(ToDevice);
+  ASSERT_SUCCESS(ToHost);
+  EXPECT_TRUE(std::equal(Input, Input + Total, Output));
+  ASSERT_SUCCESS(olDestroyQueue(Queue));
+  ASSERT_SUCCESS(olMemFree(Context, Alloc));
+  ASSERT_SUCCESS(olMemFree(Context, Buffer));
+}
 
 TEST_P(olMemcpy3DTest, Success3DRoundTrip) {
   std::vector<uint8_t> Input(Total);

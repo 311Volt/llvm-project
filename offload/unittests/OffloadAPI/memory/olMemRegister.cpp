@@ -100,6 +100,22 @@ TEST_P(olMemRegisterTest, SuccessRegisterNoLock) {
   ASSERT_SUCCESS(olMemUnregister(Device, Arr, Flags));
 }
 
+TEST_P(olMemRegisterTest, PinnedHostAllocationOffset) {
+  if (getPlatformBackend() != OL_PLATFORM_BACKEND_AMDGPU)
+    GTEST_SKIP() << "AMDGPU exposes pinned allocations at their host address";
+
+  void *Buffer;
+  ASSERT_SUCCESS(olMemAllocHost(Context, Device, 128, &Buffer));
+  ASSERT_NE(Buffer, nullptr);
+  auto *Interior = static_cast<char *>(Buffer) + 32;
+  void *PinnedPtr = nullptr;
+  ol_memory_register_flags_t Flags = {0};
+  ASSERT_SUCCESS(olMemRegister(Device, Interior, 64, Flags, &PinnedPtr));
+  EXPECT_EQ(PinnedPtr, Interior);
+  ASSERT_SUCCESS(olMemUnregister(Device, Interior, Flags));
+  ASSERT_SUCCESS(olMemFree(Context, Buffer));
+}
+
 TEST_P(olMemRegisterTest, SuccessMultipleRegisterNoLock) {
   int Arr[50];
   void *PinnedPtr = nullptr;
